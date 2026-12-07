@@ -18,6 +18,7 @@ use crate::languages::node::NodeRequest;
 use crate::languages::node::installer::{
     NodeInstaller, bin_dir, lib_dir, query_node_version_cached,
 };
+use crate::languages::node::npmrc::{self, NPM_CONFIG_USERCONFIG, NPM_CONFIG_USERCONFIG_UPPER};
 use crate::languages::node::version::EXTRA_KEY_LTS;
 use crate::languages::{ExecutionEnvironment, LanguageBackend};
 use crate::process::Cmd;
@@ -98,6 +99,8 @@ impl LanguageBackend for Node {
             let node_bin = node.node().parent().expect("Node binary must have parent");
             let new_path = prepend_paths(&[&bin_dir, node_bin]).context("Failed to join PATH")?;
             let npm_cache = store.cache_path(CacheBucket::Npm);
+            let merged_userconfig =
+                npmrc::prepare_install_userconfig(hook.project(), install_cwd, &hook.env)?;
             Npm {
                 executable: node.npm(),
                 cwd: install_cwd,
@@ -105,6 +108,9 @@ impl LanguageBackend for Node {
                 node_path: &lib_dir,
                 prefix: &info.env_path,
                 cache: &npm_cache,
+                userconfig: merged_userconfig
+                    .as_ref()
+                    .map(tempfile::NamedTempFile::path),
             }
             .install_dependencies(hook_repo.as_deref(), &hook.additional_dependencies)
             .await?;
@@ -193,6 +199,7 @@ struct Npm<'a> {
     node_path: &'a Path,
     prefix: &'a Path,
     cache: &'a Path,
+    userconfig: Option<&'a Path>,
 }
 
 impl Npm<'_> {
@@ -357,6 +364,11 @@ impl Npm<'_> {
         }
         cmd.env(NPM_CONFIG_PREFIX_ENV, self.prefix);
         cmd.env(NPM_CONFIG_CACHE_ENV, self.cache);
+        if let Some(userconfig) = self.userconfig {
+            cmd.env_remove(NPM_CONFIG_USERCONFIG_UPPER);
+            cmd.env_remove(NPM_CONFIG_USERCONFIG);
+            cmd.env(NPM_CONFIG_USERCONFIG, userconfig);
+        }
         cmd
     }
 }

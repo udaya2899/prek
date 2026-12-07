@@ -665,3 +665,164 @@ fn node_install_preserves_global_git_config_and_isolates_repository() -> anyhow:
 
     Ok(())
 }
+
+struct TestNpmRegistry {
+    port: u16,
+    global_hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    auth_headers: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+fn spawn_test_npm_registry() -> anyhow::Result<TestNpmRegistry> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut tar = tar::Builder::new(encoder);
+    for (name, mode, data) in [
+        (
+            "package/package.json",
+            0o644,
+            br#"{"name":"sentinel-pkg","version":"1.0.0","bin":{"sentinel-tool":"cli.js"}}"#
+                .as_slice(),
+        ),
+        (
+            "package/cli.js",
+            0o755,
+            b"#!/usr/bin/env node\nconsole.log(\"sentinel npmrc ok\");\n".as_slice(),
+        ),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(mode);
+        header.set_cksum();
+        tar.append_data(&mut header, name, data)?;
+    }
+    let tarball = tar.into_inner()?.finish()?;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let global_hits = Arc::new(AtomicUsize::new(0));
+    let auth_headers = Arc::new(Mutex::new(Vec::new()));
+    let global_hits_bg = Arc::clone(&global_hits);
+    let auth_bg = Arc::clone(&auth_headers);
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).is_err() {
+                continue;
+            }
+            let path = req_line.split_whitespace().nth(1).unwrap_or("");
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("authorization") {
+                        auth_bg.lock().unwrap().push(v.trim().to_string());
+                    }
+                }
+                line.clear();
+            }
+
+            let mut stream = reader.into_inner();
+            let (status, ctype, body): (&str, &str, Vec<u8>) = match path {
+                "/project/sentinel-pkg" => (
+                    "200 OK",
+                    "application/json",
+                    format!(
+                        r#"{{"name":"sentinel-pkg","dist-tags":{{"latest":"1.0.0"}},"versions":{{"1.0.0":{{"name":"sentinel-pkg","version":"1.0.0","bin":{{"sentinel-tool":"cli.js"}},"dist":{{"tarball":"http://127.0.0.1:{port}/project/sentinel-pkg.tgz"}}}}}}}}"#
+                    )
+                    .into_bytes(),
+                ),
+                "/project/sentinel-pkg.tgz" => (
+                    "200 OK",
+                    "application/octet-stream",
+                    tarball.clone(),
+                ),
+                _ => {
+                    if path.starts_with("/global/") {
+                        global_hits_bg.fetch_add(1, Ordering::SeqCst);
+                    }
+                    ("404 Not Found", "application/json", br#"{"error":"not found"}"#.to_vec())
+                }
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(&body);
+        }
+    });
+
+    Ok(TestNpmRegistry {
+        port,
+        global_hits,
+        auth_headers,
+    })
+}
+
+#[test]
+fn node_install_uses_project_npmrc_registry() -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let registry = spawn_test_npm_registry()?;
+    let port = registry.port;
+    let context = TestEnv::new()
+        .with_file(
+            ".npmrc",
+            format!(
+                "registry=http://127.0.0.1:{port}/project/\noffline=true\nignore-scripts=true\n"
+            ),
+        )
+        .with_config(indoc::indoc! {r"
+            repos:
+              - repo: local
+                hooks:
+                  - id: sentinel-npmrc
+                    name: sentinel-npmrc
+                    entry: sentinel-tool
+                    language: node
+                    always_run: true
+                    pass_filenames: false
+                    additional_dependencies:
+                      - sentinel-pkg@1.0.0
+        "})
+        .init_git();
+
+    let global_npmrc = context.child("global.npmrc");
+    global_npmrc.write_str(&format!("registry=http://127.0.0.1:{port}/global/\n"))?;
+    let user_npmrc = context.child("user.npmrc");
+    user_npmrc.write_str(&format!(
+        "registry=http://127.0.0.1:{port}/global/\n//127.0.0.1:{port}/project/:_authToken=user-secret-token\n"
+    ))?;
+
+    let output = context
+        .run()
+        .args(["--all-files", "-v"])
+        .env_remove("npm_config_globalconfig")
+        .env_remove("npm_config_userconfig")
+        .env_remove("npm_config_registry")
+        .env_remove("NPM_CONFIG_REGISTRY")
+        .env("NPM_CONFIG_GLOBALCONFIG", global_npmrc.path())
+        .env("NPM_CONFIG_USERCONFIG", user_npmrc.path())
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    assert!(String::from_utf8_lossy(&output).contains("sentinel npmrc ok"));
+    assert_eq!(registry.global_hits.load(Ordering::SeqCst), 0);
+    assert!(
+        registry
+            .auth_headers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|h| h == "Bearer user-secret-token")
+    );
+    Ok(())
+}
